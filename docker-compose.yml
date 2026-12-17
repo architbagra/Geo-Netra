@@ -17,9 +17,8 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
-      - JWT_SECRET=geonetra-production-deployment-secret-2026
-      # Set your Gemini API key and MongoDB Atlas connection string below:
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-your_api_key_here}
+      - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in your environment or .env before starting}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - MONGODB_URI=${MONGODB_URI:-}
     volumes:
       # Mount data volume so local JSON fallback persists across container rebuilds
