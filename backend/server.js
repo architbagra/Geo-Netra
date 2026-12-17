@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const crypto = require("crypto");
 const dotenv = require("dotenv");
 const path = require("path");
 const fs = require("fs/promises");
@@ -13,7 +14,31 @@ dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || "geonetra-secure-jwt-key-2026-secret";
+
+// SHA-256 hashes of legacy default/placeholder secrets so we reject them without embedding literals in source
+const REJECTED_SECRET_HASHES = new Set([
+  "84143f8b9148a45e24d66464115424db755ad48b3e132ad524d726181b828c7a",
+  "8db4c3bec9c9491382ee59ba46fbd2e8f54c2ed02c7db90b6826f8e3be660198",
+  crypto.createHash("sha256").update("replace_with_a_64_char_random_hex_secret").digest("hex"),
+  crypto.createHash("sha256").update("your_jwt_secret_here").digest("hex")
+]);
+
+function resolveJwtSecret() {
+  const configured = (process.env.JWT_SECRET || "").trim();
+  const configuredHash = configured
+    ? crypto.createHash("sha256").update(configured).digest("hex")
+    : "";
+  if (configured && configured.length >= 16 && !REJECTED_SECRET_HASHES.has(configuredHash)) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("FATAL: JWT_SECRET environment variable must be set to a strong, non-default secret in production.");
+  }
+  console.warn("WARNING: JWT_SECRET not set (or placeholder used). Generating ephemeral dev/test secret for this process.");
+  return crypto.randomBytes(32).toString("hex");
+}
+
+const JWT_SECRET = resolveJwtSecret();
 
 // Task 3.2: Rate Limiting & Brute Force Prevention
 const authRateLimiter = rateLimit({
@@ -26,7 +51,13 @@ const authRateLimiter = rateLimit({
   }
 });
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+let aiClient = null;
+function getAiClient() {
+  if (!aiClient) {
+    aiClient = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  }
+  return aiClient;
+}
 const mockRedditPath = path.join(__dirname, "mock-reddit.json");
 
 
@@ -129,7 +160,11 @@ const combinedPath = path.resolve(__dirname, "../combined");
 app.use(express.static(combinedPath));
 
 function ensureGeminiApiKey(res) {
-  if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === "your_api_key_here") {
+  if (
+    !process.env.GEMINI_API_KEY ||
+    process.env.GEMINI_API_KEY === "your_api_key_here" ||
+    process.env.GEMINI_API_KEY === "your_gemini_api_key_here"
+  ) {
     res.status(500).json({ error: "GEMINI_API_KEY is missing in backend/.env." });
     return false;
   }
@@ -213,7 +248,7 @@ app.post("/api/generate-summary", async (req, res) => {
   let lastError = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const response = await ai.models.generateContent({
+      const response = await getAiClient().models.generateContent({
         model: "gemini-2.5-flash",
         contents:
           `Analyze this hazard report:\n${rawText}\n\n` +
@@ -273,7 +308,7 @@ app.post("/api/translate", async (req, res) => {
   }
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: "gemini-2.5-flash",
       contents: `Translate this emergency telemetry observation into ${targetLanguage}. Keep the tone factual, concise and suitable for incident telemetry. Return ONLY the translated text without quotes or preamble:\n\n${text}`
     });
@@ -317,7 +352,7 @@ app.get("/api/scan-reddit", async (req, res) => {
       "If no hazards are found, return an empty array []. Do not include markdown formatting.\n\n" +
       combinedPosts;
 
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: "gemini-2.5-flash",
       contents: prompt,
       config: {
@@ -712,13 +747,29 @@ app.get("/api/hazards/export/geojson", async (req, res) => {
 app.get("/api/hazards", async (req, res) => {
   try {
     const filters = {};
-    if (req.query.bbox) {
-      filters.bbox = req.query.bbox.split(",").map(Number);
+    if (req.query.bbox !== undefined) {
+      const parts = String(req.query.bbox).split(",").map((v) => Number(v.trim()));
+      if (
+        parts.length !== 4 ||
+        parts.some((n) => !Number.isFinite(n)) ||
+        parts[0] >= parts[2] ||
+        parts[1] >= parts[3]
+      ) {
+        return res.status(400).json({
+          error: "Invalid bbox query. Expected 'minLng,minLat,maxLng,maxLat' with min < max."
+        });
+      }
+      filters.bbox = parts;
     }
     if (req.query.lat && req.query.lng) {
+      const lat = parseFloat(req.query.lat);
+      const lng = parseFloat(req.query.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        return res.status(400).json({ error: "Invalid lat/lng proximity coordinates." });
+      }
       filters.near = {
-        lat: parseFloat(req.query.lat),
-        lng: parseFloat(req.query.lng),
+        lat,
+        lng,
         maxDistance: parseFloat(req.query.radius) || 50000
       };
     }
@@ -766,14 +817,29 @@ app.post("/api/hazards", async (req, res) => {
       return res.status(400).json({ error: "type, location, and rawText are required." });
     }
 
+    let parsedLat = null;
+    let parsedLng = null;
+    if (latitude !== undefined && latitude !== null && latitude !== "") {
+      parsedLat = typeof latitude === "number" ? latitude : Number(latitude);
+      if (!Number.isFinite(parsedLat) || parsedLat < -90 || parsedLat > 90) {
+        return res.status(400).json({ error: "latitude must be a valid number between -90 and 90." });
+      }
+    }
+    if (longitude !== undefined && longitude !== null && longitude !== "") {
+      parsedLng = typeof longitude === "number" ? longitude : Number(longitude);
+      if (!Number.isFinite(parsedLng) || parsedLng < -180 || parsedLng > 180) {
+        return res.status(400).json({ error: "longitude must be a valid number between -180 and 180." });
+      }
+    }
+
     const created = await db.createHazard({
       type,
       location,
       phone,
       observerPhone,
       countryCode,
-      latitude: typeof latitude === "number" ? latitude : parseFloat(latitude) || null,
-      longitude: typeof longitude === "number" ? longitude : parseFloat(longitude) || null,
+      latitude: parsedLat,
+      longitude: parsedLng,
       severity: severity || "medium",
       rawText,
       summaryOriginal,

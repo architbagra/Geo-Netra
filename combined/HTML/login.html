@@ -47,12 +47,12 @@
           </div>
 
           <form id="signInForm" class="auth-form" novalidate>
-            <!-- Email or Phone Number -->
+            <!-- Email, Username, or Phone Number -->
             <div class="form-group">
-              <label for="signin-identifier" class="form-label">Email or Phone Number</label>
+              <label for="signin-identifier" class="form-label">Email, Username, or Phone Number</label>
               <div class="input-wrapper">
                 <input type="text" id="signin-identifier" class="form-input" 
-                  placeholder="Enter your email or phone number" required autocomplete="username" autofocus>
+                  placeholder="Enter your email, username, or phone number" required autocomplete="username" autofocus autocapitalize="none">
               </div>
             </div>
 
@@ -100,8 +100,10 @@
               <label for="reg-username" class="form-label">Username</label>
               <div class="input-wrapper">
                 <input type="text" id="reg-username" class="form-input" 
-                  placeholder="Choose a username" required autocomplete="nickname">
+                  placeholder="Choose a unique username (small letters)" required autocomplete="nickname"
+                  style="text-transform: lowercase;" autocapitalize="none">
               </div>
+              <p style="font-size:0.75rem;color:#94a3b8;margin:0.25rem 0 0;">Username must be unique and always in small letters (e.g. anuj).</p>
             </div>
 
             <!-- Email Address -->

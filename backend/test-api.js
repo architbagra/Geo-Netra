@@ -5,7 +5,27 @@
  */
 
 const { app } = require("./server");
-const http = require("http");
+const fs = require("fs");
+const path = require("path");
+
+const DATA_DIR = path.join(__dirname, "data");
+const SNAPSHOT_FILES = ["users.json", "hazards.json", "shelters.json", "verified_reporters.json"];
+const snapshots = new Map();
+
+function snapshotDataFiles() {
+  for (const name of SNAPSHOT_FILES) {
+    const filePath = path.join(DATA_DIR, name);
+    if (fs.existsSync(filePath)) {
+      snapshots.set(filePath, fs.readFileSync(filePath, "utf8"));
+    }
+  }
+}
+
+function restoreDataFiles() {
+  for (const [filePath, content] of snapshots.entries()) {
+    fs.writeFileSync(filePath, content, "utf8");
+  }
+}
 
 const TEST_PORT = process.env.TEST_PORT || 3199;
 const BASE_URL = `http://localhost:${TEST_PORT}`;
@@ -59,6 +79,7 @@ function stopTestServer() {
 
 async function runAllTests() {
   const startTime = Date.now();
+  snapshotDataFiles();
   await startTestServer();
 
   const timestamp = Date.now();
@@ -266,8 +287,71 @@ async function runAllTests() {
       }
     });
 
+    // -------------------------------------------------------------
+    // Test 12: Malformed Bounding Box Rejection (GET /api/hazards?bbox=...)
+    // -------------------------------------------------------------
+    await runTest("Geospatial Bounding-Box Validation Guard (GET /api/hazards?bbox=invalid)", async () => {
+      const res = await fetch(`${BASE_URL}/api/hazards?bbox=100,20,10,5`);
+      if (res.status !== 400) {
+        throw new Error(`Expected 400 Bad Request for inverted bbox, got ${res.status}`);
+      }
+      const res2 = await fetch(`${BASE_URL}/api/hazards?bbox=abc,1,2,3`);
+      if (res2.status !== 400) {
+        throw new Error(`Expected 400 Bad Request for non-numeric bbox, got ${res2.status}`);
+      }
+    });
+
+    // -------------------------------------------------------------
+    // Test 13: Coordinate Range Guard (POST /api/hazards)
+    // -------------------------------------------------------------
+    await runTest("Hazard Coordinate Range Validation (POST /api/hazards)", async () => {
+      const res = await fetch(`${BASE_URL}/api/hazards`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "flood",
+          location: "Test Zone",
+          rawText: "Invalid coordinates test",
+          latitude: 145.0,
+          longitude: 75.8
+        })
+      });
+      if (res.status !== 400) {
+        throw new Error(`Expected 400 Bad Request for out-of-range latitude, got ${res.status}`);
+      }
+    });
+
+    // -------------------------------------------------------------
+    // Test 14: Valid Hazard Creation + GeoJSON Feature Inclusion
+    // -------------------------------------------------------------
+    await runTest("Hazard Creation & GeoJSON Stream Reflection (POST /api/hazards)", async () => {
+      const markerText = `Integration flood test ${timestamp}`;
+      const createRes = await fetch(`${BASE_URL}/api/hazards`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "flood",
+          location: "Jaipur Test Sector",
+          rawText: markerText,
+          latitude: 26.9124,
+          longitude: 75.7873,
+          severity: "high"
+        })
+      });
+      if (createRes.status !== 201) {
+        throw new Error(`Expected 201 Created, got ${createRes.status}`);
+      }
+      const geoRes = await fetch(`${BASE_URL}/api/hazards/export/geojson`);
+      const geojson = await geoRes.json();
+      const found = geojson.features.some((f) => f.properties && f.properties.rawText === markerText);
+      if (!found) {
+        throw new Error("Created hazard was not reflected in GeoJSON export stream");
+      }
+    });
+
   } finally {
     await stopTestServer();
+    restoreDataFiles();
   }
 
   const durationMs = Date.now() - startTime;
